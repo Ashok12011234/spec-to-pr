@@ -1,0 +1,224 @@
+name: Spec → PR
+
+# One workflow, four jobs. Not four workflows.
+#
+# A pull request opened with the default GITHUB_TOKEN does not trigger
+# `pull_request` workflows, so a QA gate living in its own workflow file would
+# silently never run. Chaining the jobs with `needs:` keeps the gate wired to
+# the PR that the previous job just created.
+
+on:
+  issues:
+    types: [opened, labeled]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number carrying the spec
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: spec-to-pr-${{ github.event.inputs.issue_number || github.event.issue.number }}
+  cancel-in-progress: true
+
+env:
+  ISSUE_NUMBER: ${{ github.event.inputs.issue_number || github.event.issue.number }}
+  BRANCH: agent/issue-${{ github.event.inputs.issue_number || github.event.issue.number }}
+  # Flip the repository variable AGENT_MODE to `claude` to plan with the real
+  # model. Default is the deterministic stub, so a fork runs with no secrets.
+  AGENT_MODE: ${{ vars.AGENT_MODE || 'stub' }}
+  MAX_ATTEMPTS: "1"
+
+jobs:
+  plan:
+    name: Plan
+    # Only labelled issues reach the agent — an arbitrary issue must not be
+    # able to start a run.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.issue.labels.*.name, 'agent-task')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+
+      - run: npm ci
+
+      - name: Plan the change from the issue spec
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          MAX_COST_USD: ${{ vars.MAX_COST_USD || '0.50' }}
+          AGENT_MODEL: ${{ vars.AGENT_MODEL || 'claude-opus-5' }}
+        run: npm run plan -- --issue "$ISSUE_NUMBER"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plan
+          path: .harness/plan.json
+          if-no-files-found: error
+
+  apply:
+    name: Apply
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      pr_number: ${{ steps.pr.outputs.number }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+
+      - run: npm ci
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: plan
+          path: .harness
+
+      - name: Apply the plan (guardrails re-checked before any write)
+        run: npm run apply
+
+      - name: Commit to the agent branch
+        run: |
+          git config user.name  "spec-to-pr[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add -A
+          git commit -m "$(printf 'agent: %s (#%s)\n\nApplied the plan for issue #%s.' \
+            "$(node -p 'require("./.harness/plan.json").taskId')" "$ISSUE_NUMBER" "$ISSUE_NUMBER")"
+          git push --force -u origin "$BRANCH"
+
+      - name: Open or reuse the draft pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          {
+            echo "Closes #${ISSUE_NUMBER}"
+            echo
+            echo "## Agent rationale"
+            echo
+            jq -r '.rationale' .harness/plan.json
+            echo
+            echo "## Files written"
+            echo
+            jq -r '.files[] | "- `\(.path)`"' .harness/plan.json
+            echo
+            echo "---"
+            echo
+            printf '_planner: `%s` · attempt 1/%s · QA gate pending_\n' \
+              "$(jq -r '.planner' .harness/plan.json)" "$MAX_ATTEMPTS"
+          } > pr-body.md
+
+          existing=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            echo "reusing PR #$existing"
+            # Re-runs start from draft again so the gate's verdict is the only
+            # thing that can mark a PR ready.
+            gh pr ready "$existing" --undo
+            gh pr edit "$existing" --body-file pr-body.md
+            gh pr edit "$existing" --remove-label qa-failed || true
+            number="$existing"
+          else
+            url=$(gh pr create \
+              --draft \
+              --base "$BASE" \
+              --head "$BRANCH" \
+              --title "agent: $(jq -r '.taskId' .harness/plan.json) (#${ISSUE_NUMBER})" \
+              --body-file pr-body.md)
+            echo "opened $url"
+            number="${url##*/}"
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+  qa-gate:
+    name: QA gate (Docker sandbox)
+    needs: apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BRANCH }}
+
+      - name: Run unit and browser tests in the sandbox
+        shell: bash
+        run: |
+          set -o pipefail
+          bash scripts/qa-sandbox.sh 2>&1 | tee qa.log
+
+      - name: Keep the full log regardless of outcome
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: qa-log
+          path: qa.log
+          if-no-files-found: warn
+
+  verdict:
+    name: Verdict
+    needs: [apply, qa-gate]
+    if: always() && needs.apply.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      PR: ${{ needs.apply.outputs.pr_number }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Ensure the verdict labels exist
+        run: |
+          gh label create qa-passed --color 0e8a16 --description "QA gate green" --force
+          gh label create qa-failed --color b60205 --description "QA gate red"   --force
+          gh label create agent-task --color 1d76db --description "Spec for the agent pipeline" --force
+
+      - uses: actions/download-artifact@v8
+        if: always()
+        continue-on-error: true
+        with:
+          name: qa-log
+          path: .
+
+      - name: Green — mark the pull request ready for review
+        if: needs.qa-gate.result == 'success'
+        run: |
+          gh pr ready "$PR"
+          gh pr edit "$PR" --add-label qa-passed --remove-label qa-failed || true
+          gh pr comment "$PR" --body "$(printf '**QA gate passed.** Unit and browser tests both green inside the sandbox (no network), so this pull request is now ready for review.\n\n[Full run and logs](%s)' "$RUN_URL")"
+          gh issue comment "$ISSUE_NUMBER" --body "$(printf 'QA gate passed — #%s is ready for review.' "$PR")"
+
+      - name: Red — comment the failure on the pull request and leave it in draft
+        if: needs.qa-gate.result != 'success'
+        run: |
+          # Strip ANSI so the excerpt is readable in a comment, and cap it —
+          # the full log stays attached to the run as an artifact.
+          excerpt=$(sed -e 's/\x1b\[[0-9;]*m//g' qa.log 2>/dev/null | tail -n 50)
+          {
+            printf '**QA gate failed.** This pull request stays in draft.\n\n'
+            printf 'Result: `%s`. [Full run and logs](%s)\n\n' "${{ needs.qa-gate.result }}" "$RUN_URL"
+            printf '<details><summary>Last 50 lines of the sandbox log</summary>\n\n'
+            printf '```text\n%s\n```\n\n' "${excerpt:-no log was captured}"
+            printf '</details>\n\n'
+            printf '_The pipeline does not retry (MAX_ATTEMPTS=%s). Correct the spec and re-run._\n' "$MAX_ATTEMPTS"
+          } > verdict.md
+          gh pr comment "$PR" --body-file verdict.md
+          gh pr edit "$PR" --add-label qa-failed --remove-label qa-passed || true
+          gh issue comment "$ISSUE_NUMBER" --body "$(printf 'QA gate failed — #%s is held in draft. See the [run log](%s).' "$PR" "$RUN_URL")"

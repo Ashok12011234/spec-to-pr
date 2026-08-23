@@ -1,0 +1,45 @@
+name: Agent task
+description: A spec for the spec-to-PR pipeline to implement
+title: "spec: "
+labels: ["agent-task"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Opening this issue starts the pipeline: the agent plans a change, the
+        change lands on a branch as a draft pull request, and a sandboxed QA
+        gate decides whether that pull request becomes ready for review.
+
+  - type: input
+    id: task-id
+    attributes:
+      label: Task ID
+      description: >-
+        Lowercase kebab-case. In stub mode this selects the recorded plan under
+        `harness/fixtures/<task-id>/`.
+      placeholder: add-tax-row
+    validations:
+      required: true
+
+  - type: textarea
+    id: specification
+    attributes:
+      label: Specification
+      description: What should change, and in which files.
+      placeholder: Add an 8.5% sales tax row to the invoice, between the subtotal and the total.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance criteria
+      description: >-
+        A list, one testable claim per line, with worked numbers. These become
+        the tests — prose here produces prose tests.
+      placeholder: |
+        - `taxCents(INVOICE)` returns 14333
+        - `totalCents(INVOICE)` returns 182958
+        - the rendered tax row reads "Sales tax (8.5%)" and "$143.33"
+    validations:
+      required: true
