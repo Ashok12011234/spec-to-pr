@@ -8,8 +8,11 @@ name: Spec → PR
 # the PR that the previous job just created.
 
 on:
+  # `labeled` only, not `[opened, labeled]`: an issue opened from the template
+  # already carries the label, so both events fire and the second run cancels
+  # the first. This covers issue-opened-with-label and label-added-later alike.
   issues:
-    types: [opened, labeled]
+    types: [labeled]
   workflow_dispatch:
     inputs:
       issue_number:
@@ -102,7 +105,7 @@ jobs:
           git checkout -B "$BRANCH"
           git add -A
           git commit -m "$(printf 'agent: %s (#%s)\n\nApplied the plan for issue #%s.' \
-            "$(node -p 'require("./.harness/plan.json").taskId')" "$ISSUE_NUMBER" "$ISSUE_NUMBER")"
+            "$(jq -r '.taskId' .harness/plan.json)" "$ISSUE_NUMBER" "$ISSUE_NUMBER")"
           git push --force -u origin "$BRANCH"
 
       - name: Open or reuse the draft pull request
@@ -143,7 +146,7 @@ jobs:
               --base "$BASE" \
               --head "$BRANCH" \
               --title "agent: $(jq -r '.taskId' .harness/plan.json) (#${ISSUE_NUMBER})" \
-              --body-file pr-body.md)
+              --body-file pr-body.md | tail -n 1)
             echo "opened $url"
             number="${url##*/}"
           fi
