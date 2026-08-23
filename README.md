@@ -140,6 +140,21 @@ Faster loop without Docker: `npm run test:unit`, `npm run test:e2e`, `npm run ty
 
 ---
 
+## Pointing it at your own repo
+
+Fork it, then two settings:
+
+1. **Settings → Actions → General → Workflow permissions** — tick *Allow GitHub
+   Actions to create and approve pull requests*. Without it `gh pr create` from
+   a workflow is refused outright. The default token permission can stay
+   read-only; this workflow requests exactly what it needs per job.
+2. Labels `agent-task`, `qa-passed`, `qa-failed` — the pipeline creates these on
+   first run, or `gh label create` them ahead of time.
+
+Nothing else. No secrets are required in stub mode.
+
+---
+
 ## Layout
 
 ```
